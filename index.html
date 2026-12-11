@@ -296,7 +296,7 @@ h2{font-family:var(--cond);font-size:26px;font-weight:700;margin:2px 0 14px;line
 <body>
 
 <header class="kopf">
-  <h1><span class="marke">Lager <small id="version">v30</small></span>Filter Inventur</h1>
+  <h1><span class="marke">Lager <small id="version">v31</small></span>Filter Inventur</h1>
   <div class="summe" aria-live="polite">
     <b id="kopfSumme">0,000 m²</b>
     <small id="kopfAnzahl">0 Positionen</small>
@@ -1371,6 +1371,7 @@ function scanZuruecksetzen(){
   SCAN.zielDreh = 0;
   SCAN.zielFehl = { charge: 0, flaeche: 0 };
   SCAN.profil = null;
+  SCAN.zweiLot = false;
   SCAN.zuletztCharge = "";
   SCAN.rollenText = new Set();
   SCAN.zuletztFlaeche = "";
@@ -1793,7 +1794,9 @@ function zeigeDiagnose(v){
      Serial Lot Number (10 Ziffern, untere)  = eindeutige Nummer gegen Doppelte
      Quantity (z. B. 4.5)                    = Fläche in m²
      Hersteller-Teilenummer (Buchstaben + Ziffern) = wird ignoriert */
-const istMengeCode = t => /^\d{1,4}([.,]\d{1,3})?$/.test(t);
+const istMengeCode = t => /^\d{1,4}([.,]\d{1,3})?(\s*(SM|M2|M²|QM))?$/i.test(String(t).trim());
+/* Lot Number / Serial Lot Number: 10 Ziffern oder Buchstaben-Präfix + Ziffern (z. B. AP00149785) */
+const istLotCode = t => /^\d{10}$/.test(t) || /^[A-Z]{1,3}\d{6,10}$/i.test(t);
 
 function setzeProfil(p){
   if (SCAN.profil === p) return;
@@ -1810,32 +1813,55 @@ function setzeProfil(p){
 }
 
 function ordneTypB(liste){
+  const F = SCAN.felder;
   liste.forEach(c => {
-    if (c.art) return;
+    if (c.art || istLotCode(c.text)) return;
     if (/^\d{5,8}$/.test(c.text)) c.art = "material";
     else if (istMengeCode(c.text)) c.art = "menge";
   });
-  const lots = liste.filter(c => !c.art && /^\d{10}$/.test(c.text));
+  const lots = liste.filter(c => !c.art && istLotCode(c.text));
   const mats = liste.filter(c => c.art === "material"), mengen = liste.filter(c => c.art === "menge");
   if (lots.length > 2 || mats.length > 1 || mengen.length > 1){ liste.forEach(c => c.art = null); return; }
+  const mat = mats[0], men = mengen[0];
+  const gleich = (a, b) => b !== null && b !== undefined && a === String(b);
+
   if (lots.length === 2){
-    /* Obere Lot Number, untere Serial Lot Number. Etikett aufrecht halten. */
-    const [a, b] = lots[0].punkte;
-    const w = Math.atan2(b.y - a.y, b.x - a.x);
-    const nx = -Math.sin(w), ny = Math.cos(w);
-    lots.sort((p, q) => { const mp = mitte(p.punkte), mq = mitte(q.punkte); return (mp.x * nx + mp.y * ny) - (mq.x * nx + mq.y * ny); });
-    /* Zwei nahezu nebeneinander liegende Codes nicht willkürlich zuordnen. */
-    const mp = mitte(lots[0].punkte), mq = mitte(lots[1].punkte);
-    if (Math.abs((mq.x-mp.x)*nx + (mq.y-mp.y)*ny) < Math.max(4, Math.hypot(b.x-a.x,b.y-a.y)*0.03)) { liste.forEach(c => c.art = null); return; }
-    lots[0].art = "charge";
-    lots[1].art = "rolle";
-  } else {
-    /* Ohne zugeordnetes Lot-Paar keine Material-/Mengenwerte eines anderen Etiketts übernehmen.
-       Bereits bekanntes Lot-Paar erlaubt den Ausschnitt, in dem eine Nummer mitgelesen wird. */
-    const F = SCAN.felder;
-    const bekannt = lots.length === 1 && (lots[0].text === F.charge.wert || lots[0].text === F.rolle.wert) && F.charge.wert !== null && F.rolle.wert !== null;
-    if (!bekannt) { mats.concat(mengen).forEach(c => c.art = null); }
+    SCAN.zweiLot = true;
+    /* Reihenfolge auf dem Etikett: Customer Part Number, Lot Number (= Charge),
+       Serial Lot Number (= Rollen-Nr.), Quantity. Gemessen wird an den anderen Barcodes,
+       nicht an der Leserichtung, die je nach Leser umgedreht gemeldet wird. */
+    const [m0, m1] = lots.map(l => mitte(l.punkte));
+    let wert;
+    if (mat && men){
+      const a = mitte(mat.punkte), b = mitte(men.punkte);
+      const ax = b.x - a.x, ay = b.y - a.y, L = Math.hypot(ax, ay) || 1;
+      wert = l => ((l.x - a.x) * ax + (l.y - a.y) * ay) / L;
+    } else if (mat){
+      const a = mitte(mat.punkte); wert = l => Math.hypot(l.x - a.x, l.y - a.y);
+    } else if (men){
+      const b = mitte(men.punkte); wert = l => -Math.hypot(l.x - b.x, l.y - b.y);
+    } else {
+      wert = l => l.y;   /* Etikett aufrecht gehalten */
+    }
+    const d = wert(m1) - wert(m0);
+    const bc = lots[0].punkte, laenge = Math.hypot(bc[1].x - bc[0].x, bc[1].y - bc[0].y);
+    let [charge, rolle] = d >= 0 ? lots : [lots[1], lots[0]];
+    /* Fast gleich weit weg: nur zuordnen, wenn die Nummern schon bekannt sind */
+    const unklar = Math.abs(d) < Math.max(4, laenge * 0.08);
+    if (gleich(rolle.text, F.charge.wert) || gleich(charge.text, F.rolle.wert)) [charge, rolle] = [rolle, charge];
+    else if (unklar && !gleich(charge.text, F.charge.wert)){ liste.forEach(c => c.art = null); return; }
+    charge.art = "charge";
+    rolle.art = "rolle";
+  } else if (lots.length === 1){
+    const l = lots[0];
+    if (gleich(l.text, F.charge.wert)) l.art = "charge";
+    else if (gleich(l.text, F.rolle.wert)) l.art = "rolle";
+    /* Ganzes Etikett im Bild, aber nur ein Lot-Barcode: manche Etiketten haben
+       für die Serial Lot Number keinen Barcode. Dann ist es die Lot Number. */
+    else if (mat && men && !SCAN.zweiLot) l.art = "charge";
   }
+  /* Material und Menge nur übernehmen, wenn ein Lot-Barcode dieses Etiketts im Bild ist */
+  if (!lots.some(l => l.art)) mats.concat(mengen).forEach(c => c.art = null);
 }
 
 /* Auf einem Typ-A-Etikett steht der Rollen-Barcode in derselben Zeile rechts
@@ -1909,7 +1935,7 @@ function verarbeiteCodes(liste, vw, vh){
   const jetzt = Date.now();
   liste.forEach(c => { if (c.art === undefined) c.art = artVonRoh(c.roh !== undefined ? c.roh : c.text); });
   if (liste.some(c => c.art === "material" || c.art === "rolle")) setzeProfil("typA");
-  else if (!SCAN.profil && liste.some(c => !c.art && (/^\d{10}$/.test(c.text) || /^\d{1,4}[.,]\d{1,3}$/.test(c.text)))) setzeProfil("typB");
+  else if (!SCAN.profil && liste.some(c => !c.art && (istLotCode(c.text) || /^\d{1,4}[.,]\d{1,3}/.test(c.text) && istMengeCode(c.text)))) setzeProfil("typB");
   if (SCAN.profil === "typB") ordneTypB(liste);
   if (SCAN.profil === "typA") {
     liste.filter(c => c.art === "rolle").forEach(c => { if (SCAN.rollenText.size < 64) SCAN.rollenText.add(c.text); });
@@ -1925,7 +1951,8 @@ function verarbeiteCodes(liste, vw, vh){
     const d = Math.hypot(m.x - vw / 2, m.y - vh / 2);
     if (!beste[art] || d < beste[art].d) beste[art] = { ...c, d };
   });
-  if (["material", "rolle"].concat(SCAN.profil === "typB" ? ["charge"] : []).some(k => beste[k] && SCAN.felder[k].wert !== null && String(SCAN.felder[k].wert) !== beste[k].text && !SCAN.felder[k].manuell)){
+  if (["material", "rolle"].concat(SCAN.profil === "typB" ? ["charge"] : []).some(k => beste[k] && SCAN.felder[k].wert !== null && String(SCAN.felder[k].wert) !== beste[k].text && !SCAN.felder[k].manuell
+        && !(SCAN.profil === "typB" && [SCAN.felder.charge.wert, SCAN.felder.rolle.wert].map(String).includes(beste[k].text)))){
     const profil = SCAN.profil;
     scanZuruecksetzen(); SCAN.profil = profil;
   }
@@ -2055,7 +2082,10 @@ function rolleCode(){
 function istRolle(wert){
   if (wert === null) return false;
   const r = SCAN.felder.rolle;
-  const bekannt = [r.wert, r.bc.k, r.ocr.k, ...Object.keys(r.bc.z), ...Object.keys(r.ocr.z), ...(SCAN.rollenText || [])].filter(Boolean).map(String);
+  /* Typ B: Lot und Serial Lot sehen gleich aus. Dort zählt nur die bestätigte Rollen-Nr.,
+     sonst sperrt eine einmal vertauschte Lesung die Charge dauerhaft. */
+  const bekannt = (SCAN.profil === "typB" ? [r.wert]
+    : [r.wert, r.bc.k, r.ocr.k, ...Object.keys(r.bc.z), ...Object.keys(r.ocr.z), ...(SCAN.rollenText || [])]).filter(Boolean).map(String);
   const w = String(wert), k = kopfstehend(w);
   return bekannt.includes(w) || (SCAN.profil !== "typB" && k !== null && bekannt.includes(k));
 }
@@ -2313,7 +2343,7 @@ async function leseFlaecheUnterMaterial(quelle, qw, qh, groesse){
 }
 
 async function zielCharge(v, vw, vh){
-  const dreh = SCAN.nativ ? SCAN.zielDreh : 0;
+  const dreh = SCAN.zielDreh || 0;
   const c = await leseChargeUeberRolle(v, vw, vh, dreh, 0.3);
   if (!SCAN.aktiv || c === undefined || SCAN.profil === "typB") return;   /* unscharf übersprungen */
   if (c){
@@ -2322,7 +2352,7 @@ async function zielCharge(v, vw, vh){
     if (beobachte("charge", c, "ziel", 2) && navigator.vibrate) navigator.vibrate(30);
   } else {
     SCAN.zielFehl.charge++;
-    if (SCAN.nativ) SCAN.zielDreh = SCAN.zielDreh ? 0 : 1;
+    SCAN.zielDreh = SCAN.zielDreh ? 0 : 1;
   }
 }
 
@@ -2527,7 +2557,7 @@ async function fotoAuswerten(datei){
   const beide = () => {
     const a = liste.map(c => artVonRoh(c.roh));
     if (a.includes("material") && a.includes("rolle")) return true;
-    return liste.filter(c => /^\d{10}$/.test(c.text)).length === 2 && liste.some(c => /^\d{5,8}$/.test(c.text)) && liste.some(c => istMengeCode(c.text));
+    return liste.filter(c => istLotCode(c.text)).length >= 1 && liste.some(c => /^\d{5,8}$/.test(c.text)) && liste.some(c => istMengeCode(c.text) && !/^\d{5,8}$/.test(c.text));
   };
   for (const groesse of [1600, 1100, 2400]){
     if (!aktuell(session)) return;
@@ -2554,7 +2584,7 @@ async function fotoAuswerten(datei){
   if (!aktuell(session)) return;
   if (SCAN.worker && SCAN.aktiv && rolleCode() && SCAN.felder.charge.wert === null){
     setzeStatus("Charge wird gelesen …");
-    for (const dreh of (SCAN.nativ ? [0, 1] : [0])){
+    for (const dreh of [0, 1]){
       try {
         const c1 = await leseChargeUeberRolle(img, iw, ih, dreh, 0.5);
         if (!aktuell(session)) return;
@@ -2701,7 +2731,7 @@ function aktualisierePanel(){
   if (liveFehler) hinweis = kameraFehlerText(SCAN.kameraFehler);
   if (SCAN.ocrFehler && SCAN.profil !== "typB" && !SCAN.flaecheManuell) hinweis = "Texterkennung nicht verfügbar. Fläche bitte von Hand eingeben.";
   if (foto && speicherbar && !komplett) hinweis = "Gelb markierte Werte bitte kurz mit dem Etikett vergleichen.";
-  if (speicherbar && hatRollenNr() && F.rolle.wert === null){
+  if (speicherbar && hatRollenNr() && F.rolle.wert === null && (SCAN.profil !== "typB" || SCAN.zweiLot)){
     hinweis = rollenNrName() + " noch nicht gelesen: kurz den Barcode " + (SCAN.profil === "typB" ? "der Serial Lot Number" : "unter der Charge") + " ins Bild halten.";
   }
   if (speicherbar && !F.rolle.wert){
