@@ -296,7 +296,7 @@ h2{font-family:var(--cond);font-size:26px;font-weight:700;margin:2px 0 14px;line
 <body>
 
 <header class="kopf">
-  <h1><span class="marke">Lager <small id="version">v29</small></span>Filter Inventur</h1>
+  <h1><span class="marke">Lager <small id="version">v30</small></span>Filter Inventur</h1>
   <div class="summe" aria-live="polite">
     <b id="kopfSumme">0,000 m²</b>
     <small id="kopfAnzahl">0 Positionen</small>
@@ -1846,8 +1846,17 @@ function paareTypA(liste, vw, vh){
   const mats = liste.filter(c => c.art === "material");
   const rollen = liste.filter(c => c.art === "rolle");
   if (!rollen.length){ if (mats.length > 1) mats.forEach(m => m.art = null); return; }
+  /* Genau ein Rollen-Barcode im Bild: seine Lage dient zum Lesen der Charge darüber,
+     auch wenn der Material-Barcode gerade nicht mit im Bild ist */
+  if (rollen.length === 1) SCAN.codes.rolleOrt = { ...rollen[0], zeit: Date.now() };
   if (!mats.length){
-    rollen.forEach(r => { if (!SCAN.felder.rolle.wert || r.text !== SCAN.felder.rolle.wert) r.art = null; });
+    const F = SCAN.felder, mc = SCAN.codes.material;
+    const materialFrisch = feldOk(F.material) && mc && Date.now() - mc.zeit < 3000;
+    rollen.forEach(r => {
+      if (F.rolle.wert && r.text === F.rolle.wert) return;
+      if (rollen.length === 1 && !F.rolle.wert && materialFrisch) return;   /* zum eben gelesenen Material */
+      r.art = null;
+    });
     return;
   }
   const abstand = c => { const m = mitte(c.punkte); return Math.hypot(m.x - vw / 2, m.y - vh / 2); };
@@ -2033,6 +2042,14 @@ function kopfstehend(z){
     out += m[ch];
   }
   return out;
+}
+
+/* Lage des Rollen-Barcodes: bestätigt oder nur gesehen, der neuere zählt */
+function rolleCode(){
+  const a = SCAN.codes.rolle, b = SCAN.codes.rolleOrt;
+  if (!a) return b || null;
+  if (!b) return a;
+  return a.zeit >= b.zeit ? a : b;
 }
 
 function istRolle(wert){
@@ -2280,7 +2297,7 @@ function flaecheAusZeile(text){
 }
 
 async function leseChargeUeberRolle(quelle, qw, qh, dreh, groesse){
-  const rc = SCAN.codes.rolle;
+  const rc = rolleCode();
   if (!rc || !SCAN.worker) return null;
   const data = await ocrLesen(quelle, qw, qh, regionUeberCode(rc, dreh, quelle, qw, qh), groesse, true, SCAN.modus === "live" ? "charge" : null);
   if (data.uebersprungen) return undefined;
@@ -2335,7 +2352,7 @@ async function ocrVersuch(){
 
   const session = SCAN.sitzung, generation = SCAN.generation;
   const jobs = [];
-  if (SCAN.worker && !feldOk(F.charge) && frisch(SCAN.codes.rolle)) jobs.push(() => zielCharge(v, vw, vh));
+  if (SCAN.worker && !feldOk(F.charge) && frisch(rolleCode())) jobs.push(() => zielCharge(v, vw, vh));
   if (SCAN.worker && F.flaeche.wert === null && !SCAN.flaecheManuell && frisch(SCAN.codes.material)) jobs.push(() => zielFlaeche(v, vw, vh));
 
   /* Ganzes Etikett nur, wenn gezielt nichts möglich ist oder es mehrmals nicht klappt */
@@ -2535,7 +2552,7 @@ async function fotoAuswerten(datei){
   if (SCAN.profil === "typB"){ SCAN.fotoLaeuft = false; aktualisierePanel(); return; }
   await ladeOcr();
   if (!aktuell(session)) return;
-  if (SCAN.worker && SCAN.aktiv && SCAN.codes.rolle && SCAN.felder.charge.wert === null){
+  if (SCAN.worker && SCAN.aktiv && rolleCode() && SCAN.felder.charge.wert === null){
     setzeStatus("Charge wird gelesen …");
     for (const dreh of (SCAN.nativ ? [0, 1] : [0])){
       try {
